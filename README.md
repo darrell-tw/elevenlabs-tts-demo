@@ -15,7 +15,7 @@ Voice **George** · model `eleven_multilingual_v2` · generation receipt in [`sa
 
 The point of this repo isn't feature count — it's **clean integration engineering**: typed error handling, retry with exponential backoff, concurrency-limited async batches, structured logging, environment-based config, a tested core, and a small CLI. It is bilingual by design and ships **Traditional-Chinese** and **English** samples (see [Known limitation](#known-limitation-no-taiwanese-mandarin-accent-on-the-free-plan) for why the Chinese sample doesn't have a Taiwanese accent on the free tier).
 
-Runtime dependencies are intentionally minimal: only the official `elevenlabs` SDK. Everything else (config, retry, logging, CLI) is the Python standard library, so the integration surface is easy to audit.
+Runtime dependencies are intentionally minimal: only the official `elevenlabs` SDK and `websockets`, which the SDK already installs. Everything else (config, retry, logging, CLI) is the Python standard library, so the integration surface is easy to audit.
 
 ## How it works
 
@@ -54,6 +54,9 @@ eleven-tts voices --search Taiwan
 
 # Concurrent batch (async) from a file of one-line-per-utterance
 eleven-tts batch --input examples/lines.txt --out-dir out/ --concurrency 3
+
+# Real-time streaming over a WebSocket
+eleven-tts stream "Hello from a WebSocket." --out out/stream.mp3
 ```
 
 ## Library API
@@ -77,6 +80,49 @@ requests = [
 summary = asyncio.run(synthesize_batch_async(client, requests, concurrency=3))
 print(len(summary.succeeded), "ok,", len(summary.failed), "failed")
 ```
+
+## Real-time streaming (WebSocket)
+
+`say` sends the whole text and waits. `stream` is for text that is still being written, such as an LLM reply: it sends text and receives audio at the same time over one [`stream-input`](https://elevenlabs.io/docs/api-reference/text-to-speech/v-1-text-to-speech-voice-id-stream-input) WebSocket. If you already have the full text, `say` is simpler, and ElevenLabs notes that plain HTTP can also be faster in that case.
+
+```bash
+# Speak another program's output while it is still being produced
+my-llm "Tell me a story" | eleven-tts stream - --model eleven_flash_v2_5 --out - | ffplay -nodisp -autoexit -
+```
+
+`-` as the text reads stdin as it arrives; `--out -` writes raw audio to stdout.
+
+```python
+import asyncio
+from eleven_tts import Settings, StreamingTTSClient
+
+async def main(llm_tokens):          # any str, iterable, or async iterable of text
+    client = StreamingTTSClient(Settings.from_env())
+    async for audio in client.stream(llm_tokens, model_id="eleven_flash_v2_5"):
+        play(audio)                  # your player, or a phone/browser connection
+```
+
+Behavior worth knowing:
+
+- **Text is regrouped before sending.** LLM tokens split words (`"Hel"`, `"lo"`), so text is held until a space or full-width punctuation. Chinese has no spaces, so it goes out at `，` and `。`.
+- **Only connecting is retried.** After text has been sent, a replay would bill the same characters twice and repeat audio the listener has heard. The typed error is raised with its `retryable` flag, and the caller decides.
+- **Failed streams leave no broken file.** `stream_to_file` writes to a `.part` file and renames it on success.
+
+### Troubleshooting
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| `AuthenticationError` | The key is missing, wrong, or revoked. | Check `ELEVENLABS_API_KEY`. The key goes in the `xi-api-key` header, so confirm no proxy strips it. |
+| `PermissionError` | The key or plan can't use this voice, model, or feature. | Check the key's permissions and the plan. Try the default voice to isolate the cause. |
+| The stream is rejected when using an `eleven_v3` or `eleven_v4` model | This endpoint doesn't support those models. | Use `eleven_flash_v2_5` or `eleven_multilingual_v2`, or the separate Text to Dialogue WebSocket. |
+| `NetworkError` mentioning inactivity | No text was sent for 20 seconds, the server's default. A slow LLM or tool call is the usual reason. | Pass `inactivity_timeout` (maximum 180) to `stream()`. |
+| Connected, but the first audio is slow | The server buffers text before generating: 120 characters for the first chunk by default. | Use a Flash model, or pass `chunk_length_schedule=[50, 120, 160, 290]`. Smaller values can lower quality. |
+| `RateLimitError` | Too many requests, or too many generations at once for the plan. An open but idle WebSocket doesn't count. | Wait and retry, run fewer streams at once, or upgrade. |
+| `QuotaExceededError` | The account is out of credits. | Check usage. Retrying won't help. |
+| `NetworkError` before any audio, while `say` works | A proxy or firewall allows HTTPS but blocks the WebSocket upgrade. | Allow `wss://api.elevenlabs.io` on port 443. |
+| Audio plays as noise | The player expects a different format. `pcm_*` and `ulaw_8000` have no file header. | Match `--format` to the player. For telephony such as Twilio, use `ulaw_8000`. |
+
+Run with `--verbose --json-logs` to see the connection and retry events. The API reference doesn't document the format of WebSocket error messages, so errors are matched against the [published error codes](https://elevenlabs.io/docs/eleven-api/resources/errors), and the server's original text is always kept in the exception message.
 
 ## Configuration
 
@@ -114,7 +160,7 @@ pytest                  # unit tests only — no API key required (default)
 pytest -m integration   # real API calls — requires ELEVENLABS_API_KEY
 ```
 
-Unit tests inject a fake SDK client, so validation, error classification, retry, and async concurrency are all verified without spending any quota. The integration suite proves the repo actually talks to ElevenLabs end-to-end.
+Streaming is tested with a fake connection, plus a real WebSocket server on localhost for handshakes and close frames. For the rest, unit tests inject a fake SDK client, so validation, error classification, retry, and async concurrency are all verified without spending any quota. The integration suite proves the repo actually talks to ElevenLabs end-to-end.
 
 ## Samples
 
@@ -174,9 +220,10 @@ src/eleven_tts/
   errors.py     typed exception hierarchy + classify_api_error()
   retry.py      sync + async retry with backoff & jitter
   client.py     TTSClient / AsyncTTSClient (validate → SDK → bytes)
+  streaming.py  StreamingTTSClient (text in, audio out, over a WebSocket)
   synth.py      batch synthesis (sync sequential, async concurrency-capped)
   voices.py     list / search voices
-  cli.py        `eleven-tts` command (say / voices / batch)
+  cli.py        `eleven-tts` command (say / voices / batch / stream)
   logconf.py    structured stdlib logging
 tests/          unit tests (no key) + integration tests (-m integration)
 scripts/        generate_samples.py

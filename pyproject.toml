@@ -8,11 +8,14 @@ license = { text = "MIT" }
 authors = [{ name = "Darrell Wang" }]
 keywords = ["elevenlabs", "text-to-speech", "tts", "async", "integration"]
 
-# Runtime dependency is intentionally minimal: only the official ElevenLabs SDK
-# (which brings httpx). Everything else — config, retry, logging, CLI — uses the
-# Python standard library, to keep the integration surface easy to audit.
+# Runtime dependencies are intentionally minimal: only the official ElevenLabs SDK
+# (which brings httpx and websockets). Everything else — config, retry, logging,
+# CLI — uses the Python standard library, to keep the integration surface easy to
+# audit. websockets is listed because streaming.py imports it directly; it adds no
+# package that the SDK doesn't already install.
 dependencies = [
     "elevenlabs>=2.0,<3.0",
+    "websockets>=13.0",
 ]
 
 [project.optional-dependencies]

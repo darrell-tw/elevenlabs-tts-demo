@@ -92,7 +92,7 @@ class NetworkError(TTSError):
 # Keywords that, when present in an error body, indicate the account ran out of
 # quota rather than supplying a bad key. ElevenLabs reports quota exhaustion on
 # a 401 in some plans, so message inspection is needed to disambiguate.
-_QUOTA_HINTS = ("quota_exceeded", "quota exceeded", "exceeds your quota", "out of credits")
+_QUOTA_HINTS = ("quota_exceeded", "quota exceeded", "exceeds your quota", "out of credits", "insufficient_credits")
 
 
 def _body_text(body: Any) -> str:
@@ -209,3 +209,94 @@ def classify_api_error(exc: Exception) -> TTSError:
 
     # 4. Unknown — wrap without marking retryable.
     return TTSError(f"Unexpected error: {exc}")
+
+
+# On a WebSocket the HTTP status is already 101 by the time most failures happen,
+# so the reason arrives as text: an error message, a close reason, or both. Match
+# that text first; close codes are too coarse (1008 covers several causes).
+#
+# The names are the error types and codes from
+# https://elevenlabs.io/docs/eleven-api/resources/errors. The WebSocket reference
+# doesn't specify an error frame, so this assumes the same vocabulary, plus a few
+# plain-language variants.
+_WS_PERMISSION_HINTS = (
+    "authorization_error", "forbidden", "insufficient_permissions", "access_denied",
+    "feature_not_available", "subscription_required",
+)
+_WS_AUTH_HINTS = ("api_key", "api key", "unauthorized", "authentication", "sign_in_required")
+_WS_RATE_HINTS = ("rate_limit", "rate limit", "concurrent_limit", "too_many", "too many", "system_busy")
+_WS_SERVER_HINTS = ("internal_error", "service_unavailable", "maintenance")
+_WS_IDLE_HINTS = ("input_timeout", "inactivity")
+
+
+def _classify_websocket_reason(code: Optional[int], detail: str) -> TTSError:
+    text = detail.lower()
+    shown = f"(close code {code}) {detail}".strip() if code else detail
+
+    if any(h in text for h in _QUOTA_HINTS):
+        return QuotaExceededError(f"API quota exhausted. {shown}")
+    if any(h in text for h in _WS_IDLE_HINTS):
+        return NetworkError(
+            "The stream was closed for inactivity: no text was sent in time. "
+            f"Send text sooner or raise inactivity_timeout. {shown}"
+        )
+    if any(h in text for h in _WS_RATE_HINTS):
+        return RateLimitError(f"Rate or concurrency limit reached. {shown}", status_code=None)
+    if any(h in text for h in _WS_PERMISSION_HINTS):
+        return PermissionError(f"The key or plan lacks access to this operation. {shown}")
+    if any(h in text for h in _WS_AUTH_HINTS):
+        return AuthenticationError(f"Authentication failed. Check ELEVENLABS_API_KEY. {shown}")
+    if code in (1011, 1012, 1013) or any(h in text for h in _WS_SERVER_HINTS):
+        return ServerError(f"ElevenLabs reported a server error. {shown}")
+    if code in (1003, 1007, 1008):
+        return ValidationError(
+            f"Stream rejected. Check voice_id, model_id, and output_format. {shown}"
+        )
+    if code in (None, 1000, 1001, 1006):
+        return NetworkError(f"The connection dropped before the audio was complete. {shown}")
+    return TTSError(f"Stream failed. {shown}")
+
+
+def classify_stream_message(message: dict[str, Any]) -> Optional[TTSError]:
+    """Return a typed error if a server message reports a failure, else None."""
+    if isinstance(message.get("detail"), dict):  # the REST error body shape
+        message = {**message["detail"], "error": message["detail"].get("code")}
+    if not message.get("error") and ("audio" in message or not message.get("message")):
+        return None
+    parts = [str(message[key]) for key in ("error", "message") if message.get(key)]
+    code = message.get("code")
+    return _classify_websocket_reason(code if isinstance(code, int) else None, ": ".join(parts))
+
+
+def classify_websocket_error(exc: Exception) -> TTSError:
+    """Map a ``websockets`` or socket exception to a typed :class:`TTSError`.
+
+    A handshake refused with an HTTP status is classified exactly like the same
+    status on a REST call.
+    """
+    from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+    if isinstance(exc, InvalidStatus):
+        response = exc.response
+        body = response.body.decode("utf-8", "replace") if response.body else None
+        return classify_api_error(_HandshakeRejected(response.status_code, body, response.headers))
+    if isinstance(exc, ConnectionClosed):
+        frame = exc.rcvd
+        return _classify_websocket_reason(
+            frame.code if frame else None, frame.reason if frame else ""
+        )
+    if isinstance(exc, TimeoutError):
+        return NetworkError("Timed out while opening the WebSocket connection.")
+    if isinstance(exc, (OSError, EOFError)):
+        return NetworkError(f"Could not open the WebSocket connection: {exc}")
+    return classify_api_error(exc)
+
+
+class _HandshakeRejected(Exception):
+    """Gives a refused handshake the attributes classify_api_error() reads."""
+
+    def __init__(self, status_code: int, body: Optional[str], headers: Any) -> None:
+        super().__init__(f"handshake rejected ({status_code})")
+        self.status_code = status_code
+        self.body = body
+        self.headers = headers

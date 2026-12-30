@@ -4,6 +4,7 @@
     eleven-tts say --text-file script.txt --voice <id> --language zh
     eleven-tts voices --search Taiwan
     eleven-tts batch --input lines.txt --out-dir out/ --concurrency 3
+    my-llm | eleven-tts stream - --out - | ffplay -nodisp -autoexit -
 
 Configuration (API key etc.) comes from the environment / .env. Failures are
 reported as a single clear line and an exit code — never a raw traceback.
@@ -13,15 +14,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
+import contextlib
 import logging
+import os
 import sys
+import threading
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import AsyncIterator, Optional, Sequence
 
 from .client import AsyncTTSClient, TTSClient
 from .config import Settings
 from .errors import ConfigError, TTSError
 from .logconf import get_logger, setup_logging
+from .streaming import StreamingTTSClient
 from .synth import SynthesisRequest, synthesize_batch_async
 from .voices import list_voices, search_voices
 
@@ -60,6 +66,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--format", dest="output_format", help="output format for all items")
     p_batch.add_argument("--language", help="ISO 639-1 language code for all items")
     p_batch.add_argument("--concurrency", type=int, help="max in-flight requests")
+
+    # stream
+    p_stream = sub.add_parser("stream", help="stream text to speech over a WebSocket")
+    p_stream.add_argument("text", help="text to synthesize, or '-' to read stdin as it arrives")
+    p_stream.add_argument("--voice", help="voice id (overrides ELEVENLABS_VOICE_ID)")
+    p_stream.add_argument("--model", help="model id (overrides default)")
+    p_stream.add_argument("--format", dest="output_format", help="output format")
+    p_stream.add_argument("--language", help="ISO 639-1 language code (e.g. zh, en)")
+    p_stream.add_argument(
+        "--out", default="out/stream.mp3", help="output file, or '-' for raw audio on stdout"
+    )
 
     return parser
 
@@ -132,7 +149,56 @@ def _cmd_batch(settings: Settings, args: argparse.Namespace) -> int:
     return 0 if not summary.failed else 1
 
 
-_COMMANDS = {"say": _cmd_say, "voices": _cmd_voices, "batch": _cmd_batch}
+async def _stdin_deltas() -> AsyncIterator[str]:
+    """Yield stdin text as soon as it is written, without waiting for a newline.
+
+    Reads on a daemon thread so a failed stream can exit while stdin is still open.
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+    fd = sys.stdin.fileno()
+
+    def _read() -> None:
+        data = b"start"
+        while data:
+            data = os.read(fd, 4096)
+            with contextlib.suppress(RuntimeError):  # the loop has already closed
+                loop.call_soon_threadsafe(queue.put_nowait, data)
+
+    threading.Thread(target=_read, daemon=True).start()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while data := await queue.get():
+        yield decoder.decode(data)
+
+
+def _cmd_stream(settings: Settings, args: argparse.Namespace) -> int:
+    client = StreamingTTSClient(settings)
+    options = {
+        "voice_id": args.voice,
+        "model_id": args.model,
+        "output_format": args.output_format,
+        "language_code": args.language,
+    }
+
+    async def _run() -> None:
+        text = _stdin_deltas() if args.text == "-" else args.text
+        if args.out == "-":
+            async with contextlib.aclosing(client.stream(text, **options)) as audio:
+                async for chunk in audio:
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+            return
+        result = await client.stream_to_file(text, args.out, **options)
+        print(
+            f"Wrote {result.path} ({result.bytes_written} bytes in {result.chunks} chunks, "
+            f"first audio after {result.first_audio_seconds:.2f}s)"
+        )
+
+    asyncio.run(_run())
+    return 0
+
+
+_COMMANDS = {"say": _cmd_say, "voices": _cmd_voices, "batch": _cmd_batch, "stream": _cmd_stream}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
