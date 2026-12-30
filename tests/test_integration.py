@@ -9,11 +9,12 @@ These prove the repo's core claim: it genuinely talks to ElevenLabs end-to-end.
 """
 
 import asyncio
+import dataclasses
 
 import pytest
 
-from eleven_tts import AsyncTTSClient, Settings, TTSClient
-from eleven_tts.errors import ConfigError
+from eleven_tts import AsyncTTSClient, Settings, StreamingTTSClient, TTSClient
+from eleven_tts.errors import AuthenticationError, ConfigError
 from eleven_tts.synth import SynthesisRequest, synthesize_batch_async
 from eleven_tts.voices import search_voices
 
@@ -54,3 +55,21 @@ def test_real_async_batch(settings, tmp_path):
     summary = asyncio.run(synthesize_batch_async(client, requests, concurrency=2))
     assert len(summary.succeeded) == 2
     assert all(r.path.exists() and r.path.stat().st_size > 1000 for r in summary.succeeded)
+
+
+def test_real_websocket_stream(settings, tmp_path):
+    client = StreamingTTSClient(settings)
+    deltas = ["第一步，", "往往決定了", "之後的一切。", "Hello from ", "a WebSocket."]
+    result = asyncio.run(client.stream_to_file(deltas, tmp_path / "stream.mp3"))
+    assert _looks_like_audio(result.path.read_bytes())
+
+
+def test_real_websocket_rejects_bad_key(settings):
+    client = StreamingTTSClient(dataclasses.replace(settings, api_key="invalid"))
+
+    async def _go():
+        async for _ in client.stream("hello"):
+            pass
+
+    with pytest.raises(AuthenticationError):
+        asyncio.run(_go())
